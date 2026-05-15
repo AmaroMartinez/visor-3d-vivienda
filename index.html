@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Visor 3D Vivienda</title>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      body { background: #1a1a2e; font-family: 'Segoe UI', sans-serif; overflow: hidden; }
+      #canvas-container { width: 100vw; height: 100vh; }
+
+      #ui {
+        position: fixed;
+        top: 20px;
+        left: 20px;
+        z-index: 100;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .panel {
+        background: rgba(255,255,255,0.08);
+        backdrop-filter: blur(12px);
+        border: 1px solid rgba(255,255,255,0.15);
+        border-radius: 12px;
+        padding: 14px 18px;
+        color: white;
+        min-width: 170px;
+      }
+      .panel h3 {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        color: #aaa;
+        margin-bottom: 10px;
+      }
+      .btn-group { display: flex; flex-direction: column; gap: 6px; }
+      button {
+        background: rgba(255,255,255,0.1);
+        border: 1px solid rgba(255,255,255,0.2);
+        color: white;
+        padding: 8px 14px;
+        border-radius: 8px;
+        cursor: pointer;
+        font-size: 13px;
+        text-align: left;
+        transition: all 0.2s;
+      }
+      button:hover { background: rgba(255,255,255,0.22); }
+      button.active { background: #4f8ef7; border-color: #4f8ef7; }
+
+      #info {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(0,0,0,0.5);
+        color: rgba(255,255,255,0.7);
+        padding: 8px 20px;
+        border-radius: 20px;
+        font-size: 13px;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+      #room-label {
+        position: fixed;
+        top: 20px;
+        right: 20px;
+        background: rgba(79,142,247,0.9);
+        color: white;
+        padding: 10px 18px;
+        border-radius: 10px;
+        font-size: 14px;
+        font-weight: 600;
+        display: none;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="canvas-container"></div>
+
+    <div id="ui">
+      <div class="panel">
+        <h3>Vista</h3>
+        <div class="btn-group">
+          <button id="btn-3d" class="view-btn active">🏠 Vista 3D</button>
+          <button id="btn-top" class="view-btn">📐 Planta (2D)</button>
+          <button id="btn-exterior" class="view-btn">🌇 Exterior</button>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>Capas</h3>
+        <div class="btn-group">
+          <button id="btn-roof">🏗️ Ocultar tejado</button>
+          <button id="btn-furniture">🛋️ Mobiliario</button>
+          <button id="btn-wireframe">📦 Wireframe</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="info">🖱️ Arrastrar para rotar · Scroll para zoom · Clic derecho para mover</div>
+    <div id="room-label"></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
