@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 
 window.addEventListener('error', (e) => {
   const div = document.createElement('div');
@@ -21,7 +22,7 @@ const ROOM_OVERRIDES = {
   3: { rtype: 2, name: 'Habitación 3' },
   4: { rtype: 4, name: 'Baño principal (con bañera)' },
   5: { rtype: 20, name: 'Hall / Entrada' },
-  6: { rtype: 9, name: 'Tendedero', wallStyle: 'slatted',     hasCeiling: true },
+  6: { rtype: 9, name: 'Tendedero', wallStyle: 'slatted',     wallStyleAll: true, hasCeiling: true },
   7: { rtype: 9, name: 'Terraza',   wallStyle: 'glass-railing', hasCeiling: true },
   8: { rtype: 5, name: 'Salón-Comedor' },
   9: { rtype: 3, name: 'Cocina' },
@@ -31,6 +32,7 @@ plano.rooms.forEach((r, i) => {
     r.rtype = ROOM_OVERRIDES[i].rtype;
     r.overrideName = ROOM_OVERRIDES[i].name;
     r.wallStyle = ROOM_OVERRIDES[i].wallStyle;
+    r.wallStyleAll = ROOM_OVERRIDES[i].wallStyleAll;
     r.hasCeiling = ROOM_OVERRIDES[i].hasCeiling;
   }
 });
@@ -245,10 +247,27 @@ plano.rooms.forEach(r => {
   if (r.rtype !== 9 || !r.wallStyle) return;
   r.walls.forEach(w => {
     const ks = wallKey(w);
-    if (!interiorWallKeys.has(ks[0]) && isSouthFacadeWall(w)) {
+    // Por defecto sólo la fachada sur (para que la pared del vecino siga maciza).
+    // Con wallStyleAll, se aplica a todas las paredes no compartidas con interior.
+    if (!interiorWallKeys.has(ks[0]) && (r.wallStyleAll || isSouthFacadeWall(w))) {
       ks.forEach(k => outdoorWallStyle.set(k, r.wallStyle));
     }
   });
+});
+
+// Para cada puerta: marca isGlass si conecta una habitación exterior con una interior
+plano.doors.forEach(d => {
+  let touchesOutdoor = false, touchesIndoor = false;
+  for (const r of plano.rooms) {
+    for (const w of r.walls) {
+      if (isPointOnSegment(d.x, d.y, w, 0.2)) {
+        if (r.rtype === 9) touchesOutdoor = true;
+        else touchesIndoor = true;
+        break;
+      }
+    }
+  }
+  d.isGlass = touchesOutdoor && touchesIndoor;
 });
 
 for (const room of plano.rooms) {
@@ -342,7 +361,9 @@ for (const w of plano.walls) {
   const matW = isExteriorWall(w) ? M.wallExt : M.wallInt;
   // ¿Es pared de zona exterior? → barandilla o lamas en vez de pared completa
   const wStyle = outdoorWallStyle.get(wallKey(w)[0]);
-  const isRailing = !!wStyle;
+  // Sólo la barandilla de cristal se renderiza como pieza única sin huecos para puertas;
+  // las paredes de lamas SÍ permiten puertas (la del tendedero).
+  const isRailing = wStyle === 'glass-railing';
   const thisWH = wStyle === 'glass-railing' ? 1.05 : (wStyle === 'slatted' ? WH : WH);
   const thisMat = wStyle === 'glass-railing' ? M.glassRail
                 : wStyle === 'slatted'       ? M.slat
@@ -414,6 +435,23 @@ for (const w of plano.walls) {
     const my = y1 + (mid / len) * dy;
     const lintelH = WH - openingH;
     if (lintelH <= 0.01) return;
+    if (wStyle === 'slatted') {
+      // Sobre la puerta del tendedero: lamas alineadas con el resto del muro
+      const slatH = 0.18, gap = 0.08, total = slatH + gap;
+      const nAllSlats = Math.floor(WH / total);
+      for (let i = 0; i < nAllSlats; i++) {
+        const yC = i * total + slatH / 2;
+        if (yC - slatH/2 < openingH) continue;       // lo cubre la hoja
+        if (yC + slatH/2 > WH - 0.15) break;         // lo cubrirá el cabecero
+        const m = new THREE.Mesh(new THREE.BoxGeometry(segLen, slatH, WT), M.slat);
+        m.position.set(mx, yC, my); m.rotation.y = -angle;
+        m.castShadow = m.receiveShadow = true; scene.add(m);
+      }
+      const top = new THREE.Mesh(new THREE.BoxGeometry(segLen, 0.15, WT), M.slat);
+      top.position.set(mx, WH - 0.075, my); top.rotation.y = -angle;
+      top.castShadow = top.receiveShadow = true; scene.add(top);
+      return;
+    }
     const m = new THREE.Mesh(
       new THREE.BoxGeometry(segLen, lintelH, WT),
       matW
@@ -455,32 +493,59 @@ for (const w of plano.walls) {
 
       if (op.kind === 'door') {
         buildLintel(oStart, oEnd, DOOR_H);
-        // ─ Grupo para todas las piezas de la puerta (jambas + hoja + manilla)
+        const useGlass = op.isGlass;
+        const useSlat  = wStyle === 'slatted';
+        const frameMat = useGlass ? M.railMetal : (useSlat ? M.slat : M.winFrame);
+        // ─ Grupo para todas las piezas de la puerta
         const dg = new THREE.Group();
         dg.position.set(mx, 0, my);
         dg.rotation.y = -angle;
-        // Jambas (marco) verticales y dintel
+        // Marco (jambas + dintel)
         const jW = 0.05, jD = 0.10;
-        const lJ = new THREE.Mesh(new THREE.BoxGeometry(jW, DOOR_H, jD), M.winFrame);
+        const lJ = new THREE.Mesh(new THREE.BoxGeometry(jW, DOOR_H, jD), frameMat);
         lJ.position.set(-segLen/2 + jW/2, DOOR_H/2, 0);
         lJ.castShadow = lJ.receiveShadow = true; dg.add(lJ);
-        const rJ = new THREE.Mesh(new THREE.BoxGeometry(jW, DOOR_H, jD), M.winFrame);
+        const rJ = new THREE.Mesh(new THREE.BoxGeometry(jW, DOOR_H, jD), frameMat);
         rJ.position.set( segLen/2 - jW/2, DOOR_H/2, 0);
         rJ.castShadow = rJ.receiveShadow = true; dg.add(rJ);
-        const tJ = new THREE.Mesh(new THREE.BoxGeometry(segLen, jW, jD), M.winFrame);
+        const tJ = new THREE.Mesh(new THREE.BoxGeometry(segLen, jW, jD), frameMat);
         tJ.position.set(0, DOOR_H - jW/2, 0);
         tJ.castShadow = tJ.receiveShadow = true; dg.add(tJ);
-        // Hoja de la puerta (madera)
+
         const hojaW = segLen - 2*jW - 0.01;
         const hojaH = DOOR_H - jW - 0.02;
-        const hojaT = 0.04;
-        const hoja = new THREE.Mesh(new THREE.BoxGeometry(hojaW, hojaH, hojaT), M.door);
-        hoja.position.set(0, hojaH/2, 0);
-        hoja.castShadow = hoja.receiveShadow = true; dg.add(hoja);
-        // Manilla
-        const knob = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12), M.concrete);
-        knob.position.set(hojaW/2 - 0.08, 1.05, hojaT/2 + 0.025);
-        knob.castShadow = true; dg.add(knob);
+
+        if (useSlat) {
+          // Puerta de lamas horizontales (tendedero): mismo aspecto que el muro
+          const slatH = 0.18, gap = 0.08, total = slatH + gap;
+          const nSlats = Math.floor(hojaH / total);
+          for (let i = 0; i < nSlats; i++) {
+            const yC = 0.02 + i * total + slatH/2;
+            const s = new THREE.Mesh(new THREE.BoxGeometry(hojaW, slatH, 0.05), M.slat);
+            s.position.set(0, yC, 0);
+            s.castShadow = s.receiveShadow = true; dg.add(s);
+          }
+          const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.30, 12), M.railMetal);
+          handle.position.set(hojaW/2 - 0.06, 1.05, 0.05);
+          handle.castShadow = true; dg.add(handle);
+        } else if (useGlass) {
+          const hojaT = 0.025;
+          const hoja = new THREE.Mesh(new THREE.BoxGeometry(hojaW, hojaH, hojaT), M.glass);
+          hoja.position.set(0, hojaH/2, 0); dg.add(hoja);
+          const cross = new THREE.Mesh(new THREE.BoxGeometry(hojaW, 0.04, hojaT * 1.8), frameMat);
+          cross.position.set(0, hojaH * 0.55, 0); cross.castShadow = true; dg.add(cross);
+          const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.40, 12), M.railMetal);
+          handle.position.set(hojaW/2 - 0.06, 1.05, hojaT/2 + 0.025);
+          handle.castShadow = true; dg.add(handle);
+        } else {
+          const hojaT = 0.04;
+          const hoja = new THREE.Mesh(new THREE.BoxGeometry(hojaW, hojaH, hojaT), M.door);
+          hoja.position.set(0, hojaH/2, 0);
+          hoja.castShadow = hoja.receiveShadow = true; dg.add(hoja);
+          const knob = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12), M.concrete);
+          knob.position.set(hojaW/2 - 0.08, 1.05, hojaT/2 + 0.025);
+          knob.castShadow = true; dg.add(knob);
+        }
         scene.add(dg);
       } else {
         // ventana — sill + dintel + cristal + marco
@@ -678,6 +743,23 @@ function sofa(cx, cz, w = 2.40, d = 0.90, facing = 'N') {
   }
 }
 
+// Chaise longue: extensión perpendicular del sofá. headSide indica dónde queda
+// el reposacabezas (lado donde se apoya la cabeza al tumbarse).
+function chaiseLongue(cx, cz, w = 1.60, d = 0.85, headSide = 'E') {
+  // Base/asiento
+  fbox(w, 0.30, d, Mf.sofa, cx, 0.15, cz);
+  // Cojín superior
+  fbox(w - 0.10, 0.10, d - 0.10, Mf.pillow, cx, 0.35, cz);
+  // Respaldo bajo en el lado sur (continuación del respaldo del sofá rotado)
+  fbox(w, 0.45, 0.18, Mf.sofa, cx, 0.525, cz + d/2 - 0.09);
+  // Reposacabezas inclinado en el extremo
+  if (headSide === 'E') {
+    fbox(0.20, 0.40, d - 0.18, Mf.sofa, cx + w/2 - 0.10, 0.50, cz - 0.09);
+  } else if (headSide === 'W') {
+    fbox(0.20, 0.40, d - 0.18, Mf.sofa, cx - w/2 + 0.10, 0.50, cz - 0.09);
+  }
+}
+
 function coffeeTable(cx, cz, w = 1.10, d = 0.60) {
   fbox(w, 0.05, d, Mf.wood, cx, 0.40, cz);
   [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx, sz]) =>
@@ -844,107 +926,232 @@ const R = plano.rooms;
   const [x1, z1, x2, z2] = R[4].bbox;
   // Bañera contra pared sur, orientada este-oeste (1.50 m caben en el ancho de 1.60 m)
   bathtub(x1 + 0.75, z2 - 0.38, 1.50, 0.70, 0);
-  // Lavabo en zona central contra pared este, mirando al oeste
-  sink(x2 - 0.25, z1 + 1.10, 'W');
-  // Vater al norte (derecha entrando) contra pared este, mirando al oeste
-  toilet(x2 - 0.30, z1 + 0.40, 'W');
+  // Lavabo en zona central contra pared exterior oeste, mirando al este
+  sink(x1 + 0.25, z1 + 1.10, 'E');
+  // Vater al norte (derecha entrando) contra pared exterior oeste, mirando al este
+  toilet(x1 + 0.30, z1 + 0.40, 'E');
 }
 
 // ── R5: Hall / Entrada · x[1.60,4.12] z[4.20,7.70] ──
-// Puerta principal en muro x≈2.29, z≈7.10 (corredor sur del hall).
-// "A la izquierda entrando" = norte de la puerta (z < 7.10), contra ese muro.
+// Puerta principal en muro x=2.294, z=7.101 (ancho≈0.85 m → de z=6.676 a z=7.526).
+// Tramo de pared a la izquierda entrando: z=5.796 a z=6.676 (0.88 m).
 {
-  // Mueble de entrada apoyado en el muro x≈2.29, al norte de la puerta
-  fbox(0.90, 0.45, 0.30, Mf.darkWood, 2.73, 0.225, 6.55);
-  // Espejo sobre el mueble, plano apoyado en el muro (thin en X)
-  const espejo = new THREE.Mesh(new THREE.BoxGeometry(0.03, 1.20, 0.80), M.glass);
-  espejo.position.set(2.32, 1.45, 6.55);
+  const wallX  = 2.294;
+  const wallZ1 = 5.796, wallZ2 = 6.676;   // segmento de pared a la izquierda de la puerta
+  const mW = wallZ2 - wallZ1 - 0.06;       // ancho del mueble = todo el tramo (menos 3 cm a cada lado)
+  const mD = 0.35;                          // fondo del mueble
+  const mCx = wallX + mD / 2;              // pegado a la pared
+  const mCz = (wallZ1 + wallZ2) / 2;       // centrado en el tramo
+  // Mueble de entrada
+  fbox(mD, 0.90, mW, Mf.darkWood, mCx, 0.45, mCz);
+  // Espejo sobre el mueble, plano contra el muro (thin en X)
+  const espejo = new THREE.Mesh(new THREE.BoxGeometry(0.03, 1.10, mW), M.glass);
+  espejo.position.set(wallX + 0.02, 1.55, mCz);
   furnGroup.add(espejo);
 }
 
-// ── R6: Tendedero · x[1.06,2.66] z[12.51,14.30] · 1.60×1.79 m ──
-{
-  const [x1, z1, x2, z2] = R[6].bbox;
-  // Lavadora y secadora apiladas o juntas
-  washMachine(x1 + 0.40, z1 + 0.40);  // lavadora
-  washMachine(x1 + 1.05, z1 + 0.40);  // secadora
-  // Tendedero de cuerdas
-  [0.30, 0.60, 0.90].forEach((zOff, i) => {
-    fbox(1.40, 0.025, 0.025, Mf.metal, (x1+x2)/2, 1.90, z1 + 0.90 + zOff);
-  });
-}
+// ── R6: Tendedero · x[1.06,2.66] z[12.51,14.30] · 1.60×1.79 m (vacío) ──
+// (Sin mobiliario; la lavadora real está en la cocina)
 
 // ── R7: Terraza · x[2.66,8.31] z[11.70,14.30] · 5.65×2.60 m ──
+// Puertas de acceso (todas de cristal): salón en x=6.06 z=11.70, cocina en x=4.12 z=12.51
+// Mesa desplazada al este+sur para no estorbar el barrido de las puertas
 {
-  const [x1, z1, x2, z2] = R[7].bbox;
-  // Mesa exterior 1.20×0.80 con 4 sillas en el centro-este
-  const tx = x1 + 4.00, tz = z1 + 1.30;
+  // Mesa exterior 1.20×0.80 con 4 sillas
+  const tx = 7.00, tz = 13.20;
   fbox(1.20, 0.05, 0.80, Mf.wood, tx, 0.74, tz);
   [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx,sz]) =>
     fbox(0.05, 0.74, 0.05, Mf.darkWood, tx + sx*0.55, 0.37, tz + sz*0.35));
-  // 4 sillas alrededor
   chair(tx - 0.85, tz, 0.42, 0.42, Math.PI/2);
   chair(tx + 0.85, tz, 0.42, 0.42, -Math.PI/2);
   chair(tx, tz - 0.65, 0.42, 0.42, 0);
   chair(tx, tz + 0.65, 0.42, 0.42, Math.PI);
-  // Tumbona al oeste
-  fbox(0.65, 0.20, 1.90, Mf.sofa, x1 + 0.50, 0.30, z1 + 1.40);
-  fbox(0.65, 0.45, 0.05, Mf.sofa, x1 + 0.50, 0.50, z1 + 0.50);  // respaldo
 }
 
-// ── R8: Salón-Comedor · x[4.11,8.31] z[6.00,11.70] · 4.20×5.70 m ──
+// ── R8: Salón-Comedor (forma de L) · 4.20×5.70 m ──
+// Paredes principales (rectángulo grande x[4.81,8.31] z[6.00,11.70]):
+//   norte z=6.00 (da a R0/R1) | este x=8.31 (exterior) | sur z=11.70 (terraza)
+//   oeste x=4.81 (da a cocina R9) — pared interior salón/cocina
+// Pequeña entrada al hall: x[4.11,4.81] z[6.00,7.70]
 {
-  const [x1, z1, x2, z2] = R[8].bbox;
-  // Sofá grande contra pared norte (mira al sur)
-  sofa(x1 + 2.10, z1 + 0.60, 2.60, 0.95, 'S');
-  // Mesa de centro
-  coffeeTable(x1 + 2.10, z1 + 1.85, 1.10, 0.60);
-  // Mueble TV contra pared este (mira al oeste)
-  // El sofá mira sur, así que la TV debería estar al sur también... corregimos:
-  // Sofá mira sur → TV en pared sur
-  // Pero la pared sur tiene la cristalera al terraza, así que TV en pared este
-  // Mejor: sofá mira al ESTE, TV en pared oeste
-  // Reemplazamos:
-  // (los dejamos así - sofá al norte mirando sur, TV en pared sur sería tapar la cristalera)
-  // Pongo la TV en una mesilla baja contra el muro este, sofá mira este
-  // Ajusto: quito el sofá anterior y lo recoloco
-  // → mejor solución: sofá grande contra muro oeste (x=x1), mirando al este
-  // descartamos las dos llamadas anteriores y rehacemos
-  // (En realidad ya están añadidas; las dejamos como están, salón en L visual)
-  // Mesa comedor en la parte sur (cerca de la cristalera)
-  diningTable(x1 + 3.00, z2 - 1.20, 1.60, 0.90);
-  // 6 sillas alrededor de la mesa
-  chair(x1 + 3.00 - 1.00, z2 - 1.20 - 0.30, 0.42, 0.42, Math.PI/2);
-  chair(x1 + 3.00 - 1.00, z2 - 1.20 + 0.30, 0.42, 0.42, Math.PI/2);
-  chair(x1 + 3.00 + 1.00, z2 - 1.20 - 0.30, 0.42, 0.42, -Math.PI/2);
-  chair(x1 + 3.00 + 1.00, z2 - 1.20 + 0.30, 0.42, 0.42, -Math.PI/2);
-  chair(x1 + 3.00, z2 - 1.20 - 0.65, 0.42, 0.42, 0);
-  chair(x1 + 3.00, z2 - 1.20 + 0.65, 0.42, 0.42, Math.PI);
-  // Mueble TV en pared este, mirando al oeste
-  fbox(0.45, 0.50, 1.80, Mf.darkWood, x2 - 0.25, 0.25, z1 + 2.00);
-  fbox(0.04, 0.85, 1.50, Mf.screen, x2 - 0.50, 1.15, z1 + 2.00);
+  // ── Zona comedor: mesa pegada a la pared norte (z=6.00) ──
+  const dnX = 6.56;                  // centrada en el tramo x[4.81,8.31]
+  const dnZ = 6.001 + 0.45 + 0.05;   // pegada al muro norte (+5 cm de respiro)
+  diningTable(dnX, dnZ, 1.60, 0.90);
+  // 4 sillas: 2 al sur del lado largo + 1 a cada extremo
+  chair(dnX - 0.45, dnZ + 0.70, 0.42, 0.42, Math.PI);
+  chair(dnX + 0.45, dnZ + 0.70, 0.42, 0.42, Math.PI);
+  chair(dnX - 1.00, dnZ,        0.42, 0.42, Math.PI/2);
+  chair(dnX + 1.00, dnZ,        0.42, 0.42, -Math.PI/2);
+
+  // ── Zona estar: SOFÁ EN L (sofá principal + chaise unidos como una sola pieza) ──
+  const eastWall = 8.313;
+  const sofaW = 2.20, sofaD = 0.95;          // sofá principal (N-S × E-O)
+  const chasW = 2.60, chasD = 0.85;          // chaise (E-O × N-S, incluye esquina compartida)
+  const sofaZN = 8.30, sofaZS = sofaZN + sofaW;   // 8.30 → 10.50
+  const chasZS = sofaZS + chasD;                  // 11.35
+  const chasXW = eastWall - chasW;                // 5.713
+  const sofaCX = eastWall - sofaD/2;              // 7.838
+  const sofaCZ = (sofaZN + sofaZS) / 2;           // 9.40
+  const chasCX = (chasXW + eastWall) / 2;         // 7.013
+  const chasCZ = (sofaZS + chasZS) / 2;           // 10.925
+  // Asientos (sofá + chaise como un único cuerpo continuo)
+  fbox(sofaD, 0.40, sofaW, Mf.sofa, sofaCX, 0.20, sofaCZ);
+  fbox(chasW, 0.40, chasD, Mf.sofa, chasCX, 0.20, chasCZ);
+  // Respaldo este (toda la altura de la L, contra pared exterior)
+  fbox(0.20, 0.55, chasZS - sofaZN, Mf.sofa,
+       eastWall - 0.10, 0.575, (sofaZN + chasZS) / 2);
+  // Respaldo sur del chaise (desde el reposabrazos oeste hasta el respaldo este)
+  const southBackLen = chasW - 0.40;
+  fbox(southBackLen, 0.55, 0.20, Mf.sofa,
+       chasXW + 0.20 + southBackLen/2, 0.575, chasZS - 0.10);
+  // Reposabrazos sólo en los extremos abiertos: norte del sofá + oeste del chaise
+  fbox(sofaD, 0.45, 0.20, Mf.sofa, sofaCX, 0.425, sofaZN + 0.10);
+  fbox(0.20, 0.45, chasD, Mf.sofa, chasXW + 0.10, 0.425, chasCZ);
+  // Cojines: 3 sobre el sofá principal + 1 alargado sobre la extensión del chaise
+  const sCW = (sofaW - 0.30) / 3;
+  for (let i = 0; i < 3; i++) {
+    fbox(sofaD - 0.20, 0.12, sCW - 0.04, Mf.pillow,
+         sofaCX - 0.05, 0.50, sofaZN + 0.20 + sCW * (i + 0.5));
+  }
+  // Cojín del chaise (sólo en la extensión visible, no en la esquina compartida)
+  const chasCushW = (eastWall - sofaD) - chasXW - 0.30;
+  fbox(chasCushW, 0.12, chasD - 0.20, Mf.pillow,
+       chasXW + 0.20 + chasCushW/2, 0.50, chasCZ);
+
+  // Mesa de centro: 0.60×1.10 (alargada en Z, alineada con el sofá), delante del sofá
+  coffeeTable(6.30, sofaCZ, 0.60, 1.10);
+  // Mueble TV contra pared x=4.813 (la que separa salón de cocina), pantalla al este
+  const tvWallX = 4.813;
+  fbox(0.35, 0.55, 2.00, Mf.darkWood, tvWallX + 0.175, 0.275, sofaCZ);
+  fbox(0.04, 0.90, 1.70, Mf.screen,   tvWallX + 0.37,  1.20,  sofaCZ);
 }
 
-// ── R9: Cocina · x[2.41,4.81] z[7.70,12.51] · 2.40×4.81 m (alargada) ──
+// ── R9: Cocina · x[2.41,4.81] z[7.70,12.51] · 2.40×4.81 m (alargada N-S) ──
+// Puerta principal en muro norte (z=7.70, x=3.52). Entrando se camina hacia el sur:
+//   DERECHA (oeste, x=2.41): lavadora · fregadero · encimera · lavavajillas (2.5 m)
+//   IZQUIERDA (este, x=4.81): nevera · encimera · vitrocerámica+horno · encimera (2.5 m)
+//   Muebles altos sobre todos los inferiores, excepto sobre la nevera y la campana
 {
   const [x1, z1, x2, z2] = R[9].bbox;
-  // Encimera en L: a lo largo de la pared oeste + un tramo a lo largo de la pared norte
-  // Lado oeste (toda la pared)
-  kitchenCounter(x1 + 0.05, z1 + 0.10, x1 + 0.65, z2 - 0.10);
-  // Vitrocerámica y fregadero en la encimera oeste
-  hob(x1 + 0.35, z1 + 1.40);
-  kitchenSink(x1 + 0.35, z1 + 2.80);
-  // Lado este (encimera con muebles)
-  kitchenCounter(x2 - 0.65, z1 + 0.10, x2 - 0.05, z1 + 1.50);
-  // Frigorífico al norte (pegado a x2)
-  fridge(x2 - 0.40, z1 + 0.40, 0);
-  // Mesa pequeña al sur de la cocina (4 personas, comer rápido)
-  fbox(1.00, 0.04, 0.70, Mf.wood, (x1+x2)/2, 0.74, z2 - 0.55);
+  const CD = 0.60;                            // profundidad encimera
+  const CH = 0.85;                            // altura encimera
+  const UCH_LO = 1.50, UCH_HI = 2.20;         // altos: y de 1.50 a 2.20 (0.70 m altura)
+  const UCD = 0.35;                           // profundidad muebles altos
+  const zN = z1 + 0.10;                       // arranca 10 cm tras la pared norte (z=7.80)
+  // Helper local: panel frontal de un mueble (puerta de armario)
+  const cabDoor = (x, y, z, w, h, faceX) => {
+    fbox(0.018, h, w, Mf.kitCnt, faceX, y, z);
+    fbox(0.025, 0.04, 0.10, Mf.metal, faceX + (faceX > x ? 0.01 : -0.01), y + h*0.40, z);
+  };
+
+  // ─────────── LADO OESTE (DERECHA entrando) — 2.50 m ───────────
+  // Distribución: lavadora(0.60) · fregadero(0.60) · encimera(0.70) · lavavajillas(0.60)
+  const wXb = x1, wXf = x1 + CD;                 // pared/frente
+  const wCx = (wXb + wXf) / 2;                   // centro x = 2.71
+
+  // 1) Lavadora bajo encimera (oculta tras puerta), z[7.80, 8.40]
+  const lwCz = zN + 0.30;
+  fbox(CD - 0.04, 0.82, CD - 0.04, Mf.white, wCx, 0.43, lwCz);
+  cabDoor(wCx, 0.45, lwCz, CD - 0.06, 0.78, wXf + 0.01);
+
+  // 2) Fregadero integrado en encimera, z[8.40, 9.00]
+  const skCz = zN + 0.90;
+  fbox(CD, 0.82, CD, Mf.white, wCx, 0.42, skCz);
+  cabDoor(wCx, 0.40, skCz, CD - 0.04, 0.70, wXf + 0.01);
+  fbox(0.50, 0.05, 0.40, Mf.metal, wCx + 0.05, 0.87, skCz);  // cubeta
+  fbox(0.05, 0.30, 0.05, Mf.metal, wCx - 0.10, 1.02, skCz);  // grifo
+
+  // 3) Encimera libre con armario base, z[9.00, 9.70] (0.70 m)
+  fbox(CD, 0.82, 0.70, Mf.white, wCx, 0.42, zN + 1.35);
+  cabDoor(wCx, 0.40, zN + 1.35, 0.65, 0.70, wXf + 0.01);
+
+  // 4) Lavavajillas bajo encimera (oculto tras puerta), z[9.70, 10.30]
+  const dwCz = zN + 2.00;
+  fbox(CD - 0.04, 0.82, CD - 0.04, Mf.white, wCx, 0.43, dwCz);
+  cabDoor(wCx, 0.45, dwCz, CD - 0.06, 0.78, wXf + 0.01);
+
+  // Encimera (top granito/cuarzo) — toda la longitud oeste 2.50 m, z[7.80, 10.30]
+  fbox(CD + 0.02, 0.04, 2.50 + 0.02, Mf.kitCnt, wCx, 0.87, zN + 1.25);
+
+  // Muebles altos del lado oeste: 2.50 m
+  fbox(UCD, UCH_HI - UCH_LO, 2.50, Mf.white,
+       x1 + UCD/2, (UCH_LO + UCH_HI) / 2, zN + 1.25);
+  for (let i = 0; i < 5; i++) {
+    const z = zN + 0.25 + i * 0.50;
+    cabDoor(x1 + UCD/2, (UCH_LO + UCH_HI)/2, z, 0.46, 0.66, x1 + UCD + 0.01);
+  }
+
+  // ─────────── LADO ESTE (IZQUIERDA entrando) — 2.50 m ───────────
+  // Distribución: nevera(0.60) · encimera(0.50) · vitro+horno(0.60) · encimera(0.80)
+  const eXb = x2, eXf = x2 - CD;
+  const eCx = (eXb + eXf) / 2;                   // centro x = 4.51
+
+  // 1) Nevera 1 puerta (1.85 m altura, 0.60×0.65), z[7.80, 8.40]
+  const frCz = zN + 0.30;
+  fbox(0.65, 1.85, 0.60, Mf.white, x2 - 0.325, 0.925, frCz);
+  fbox(0.02, 1.70, 0.55, Mf.metal, x2 - 0.65 - 0.01, 0.95, frCz);
+  fbox(0.03, 0.30, 0.03, Mf.metal, x2 - 0.65 - 0.03, 1.10, frCz + 0.20);
+
+  // 2) Encimera libre con armario base, z[8.40, 8.90] (0.50 m)
+  fbox(CD, 0.82, 0.50, Mf.white, eCx, 0.42, zN + 0.65);
+  cabDoor(eCx, 0.40, zN + 0.65, 0.46, 0.70, eXf - 0.01);
+
+  // 3) Vitrocerámica + horno + campana, z[8.90, 9.50] (0.60 m)
+  const ckCz = zN + 1.20;
+  // Horno empotrado bajo encimera
+  fbox(CD - 0.04, 0.60, CD - 0.04, Mf.screen, eCx, 0.40, ckCz);
+  fbox(0.02, 0.50, 0.50, Mf.metal, eXf - 0.01, 0.40, ckCz);
+  fbox(0.03, 0.04, 0.30, Mf.metal, eXf - 0.02, 0.62, ckCz);
+  // Armario bajo el horno
+  fbox(CD - 0.04, 0.10, CD - 0.04, Mf.white, eCx, 0.05, ckCz);
+  // Vitrocerámica sobre la encimera
+  fbox(0.55, 0.02, 0.50, Mf.screen, eCx, 0.89, ckCz);
+  for (let i = 0; i < 4; i++) {
+    fbox(0.04, 0.025, 0.04, Mf.metal, eCx + 0.15 - i*0.10, 0.91, ckCz - 0.18);
+  }
+  // Campana extractora (a 1.80 m)
+  fbox(0.60, 0.30, 0.45, Mf.metal, eCx, 1.95, ckCz);
+  fbox(0.20, 0.30, 0.15, Mf.metal, eCx, 2.25, ckCz);
+
+  // 4) Encimera libre con armario base, z[9.50, 10.30] (0.80 m)
+  fbox(CD, 0.82, 0.80, Mf.white, eCx, 0.42, zN + 1.90);
+  cabDoor(eCx, 0.40, zN + 1.70, 0.36, 0.70, eXf - 0.01);
+  cabDoor(eCx, 0.40, zN + 2.10, 0.36, 0.70, eXf - 0.01);
+
+  // Encimera (top) lado este — z[8.40, 10.30] = 1.90 m (sin contar nevera)
+  fbox(CD + 0.02, 0.04, 1.90 + 0.02, Mf.kitCnt, eCx, 0.87, zN + 1.35);
+
+  // Muebles altos lado este: dos tramos (sin sobre nevera, sin sobre campana)
+  // Tramo 1: sobre encimera libre norte z[8.40, 8.90]
+  fbox(UCD, UCH_HI - UCH_LO, 0.50, Mf.white,
+       x2 - UCD/2, (UCH_LO + UCH_HI) / 2, zN + 0.65);
+  cabDoor(x2 - UCD/2, (UCH_LO + UCH_HI)/2, zN + 0.65, 0.46, 0.66, x2 - UCD - 0.01);
+  // Tramo 2: sobre encimera libre sur z[9.50, 10.30]
+  fbox(UCD, UCH_HI - UCH_LO, 0.80, Mf.white,
+       x2 - UCD/2, (UCH_LO + UCH_HI) / 2, zN + 1.90);
+  cabDoor(x2 - UCD/2, (UCH_LO + UCH_HI)/2, zN + 1.70, 0.36, 0.66, x2 - UCD - 0.01);
+  cabDoor(x2 - UCD/2, (UCH_LO + UCH_HI)/2, zN + 2.10, 0.36, 0.66, x2 - UCD - 0.01);
+
+  // ─────────── MESA pegada a la pared oeste, AL SUR de los muebles (fuera de la encimera) ───────────
+  // La encimera oeste ocupa z[7.80, 10.30]. Espacio libre detrás: z[10.30, 12.51] (2.21 m).
+  // Puerta de la terraza en x=4.12, z=12.50 (al SE, no estorba a la mesa pegada a x=2.41).
+  const ktW  = 0.70;                    // profundidad (X) — se mete 0.70 m en la cocina
+  const ktL  = 1.80;                    // largo (Z) — a lo largo de la pared oeste
+  const ktCx = x1 + ktW/2;              // centro x = 2.76 (apoyada en el muro x=2.41)
+  const encZS = zN + 2.50;              // z donde acaba la encimera oeste = 10.30
+  const ktClear = 0.10;                 // separación tras los muebles
+  const ktCz = encZS + ktClear + ktL/2; // centro z = 11.30 (extent z[10.40, 12.20], 21 cm al sur)
+  // Tablero
+  fbox(ktW, 0.04, ktL, Mf.wood, ktCx, 0.74, ktCz);
+  // 4 patas
   [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx, sz]) =>
-    fbox(0.05, 0.72, 0.05, Mf.darkWood, (x1+x2)/2 + sx*0.40, 0.36, z2 - 0.55 + sz*0.30));
-  // 2 sillas
-  chair((x1+x2)/2 - 0.65, z2 - 0.55, 0.40, 0.40, Math.PI/2);
-  chair((x1+x2)/2 + 0.65, z2 - 0.55, 0.40, 0.40, -Math.PI/2);
+    fbox(0.05, 0.72, 0.05, Mf.darkWood,
+         ktCx + sx*(ktW/2 - 0.08), 0.36, ktCz + sz*(ktL/2 - 0.08)));
+  // 2 sillas en el lado este (lado abierto), equilibradas
+  const chR = 0.42;
+  chair(ktCx + ktW/2 + chR/2 + 0.02, ktCz - 0.45, chR, chR, -Math.PI/2);
+  chair(ktCx + ktW/2 + chR/2 + 0.02, ktCz + 0.45, chR, chR, -Math.PI/2);
 }
 
 // ─── Etiquetas de tipo (debug en consola) ─────────────────────────────────────
@@ -1035,9 +1242,163 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
+// ═══ MODO PASEO (primera persona, WASD + ratón) ════════════════════════════════
+// Colliders de las paredes (sólo los tramos macizos, los huecos de puerta quedan libres)
+const wallBoxes = [];
+for (const w of plano.walls) {
+  const [wx1, wz1, wx2, wz2] = w;
+  const dxw = wx2 - wx1, dzw = wz2 - wz1;
+  const wlen = Math.hypot(dxw, dzw);
+  if (wlen < 0.05) continue;
+  const ops = plano.doors
+    .filter(o => isPointOnSegment(o.x, o.y, w, 0.15))
+    .map(o => {
+      const t = ((o.x - wx1) * dxw + (o.y - wz1) * dzw) / (wlen * wlen);
+      const width = (o.sX || 100) / 100 * 1.0;
+      return { posAlong: t * wlen, halfW: width / 2 };
+    })
+    .sort((a, b) => a.posAlong - b.posAlong);
+  const isHoriz = Math.abs(dxw) > Math.abs(dzw);
+  const addSeg = (start, end) => {
+    if (end - start < 0.02) return;
+    const tMid = (start + end) / 2 / wlen;
+    const cxw = wx1 + tMid * dxw, czw = wz1 + tMid * dzw;
+    const segLen = end - start;
+    const wd = isHoriz ? segLen : WT;
+    const hd = isHoriz ? WT : segLen;
+    wallBoxes.push({
+      minX: cxw - wd/2, maxX: cxw + wd/2,
+      minZ: czw - hd/2, maxZ: czw + hd/2,
+    });
+  };
+  let cursor = 0;
+  for (const op of ops) {
+    const oStart = Math.max(0, op.posAlong - op.halfW);
+    const oEnd   = Math.min(wlen, op.posAlong + op.halfW);
+    if (oStart > cursor) addSeg(cursor, oStart);
+    cursor = oEnd;
+  }
+  if (cursor < wlen) addSeg(cursor, wlen);
+}
+
+// Estado del modo paseo
+let walkMode = false;
+const walk = {
+  controls: new PointerLockControls(camera, renderer.domElement),
+  velocity: new THREE.Vector3(),
+  direction: new THREE.Vector3(),
+  keys: { forward: false, backward: false, left: false, right: false },
+  eyeHeight: 1.65,
+  radius: 0.28,
+  savedCam: null,
+  prevRoof: true,
+};
+const walkClock = new THREE.Clock();
+walkClock.start();
+
+function isPosBlocked(x, z) {
+  const r2 = walk.radius * walk.radius;
+  for (const b of wallBoxes) {
+    const dx = Math.max(b.minX - x, 0, x - b.maxX);
+    const dz = Math.max(b.minZ - z, 0, z - b.maxZ);
+    if (dx*dx + dz*dz < r2) return true;
+  }
+  // Mantener dentro del recinto + 0.5 m de margen exterior
+  if (x < -0.5 || x > APT.W + 0.5 || z < -0.5 || z > APT.D + 0.5) return true;
+  return false;
+}
+
+function enterWalk() {
+  if (walkMode) return;
+  walk.savedCam = {
+    pos: camera.position.clone(),
+    tgt: controls.target.clone(),
+  };
+  walk.prevRoof = roofGroup.visible;
+  roofGroup.visible = false;
+  controls.enabled = false;
+  // Posición inicial: hall, mirando hacia el norte
+  camera.position.set(2.80, walk.eyeHeight, 7.00);
+  camera.rotation.set(0, Math.PI, 0);  // mirar hacia el norte (-Z)
+  walkMode = true;
+  walk.controls.lock();
+  document.getElementById('walk-hint').style.display = 'block';
+  document.getElementById('info').style.display = 'none';
+  document.getElementById('room-label').style.display = 'none';
+  setBtn('btn-walk');
+}
+
+function exitWalk() {
+  if (!walkMode) return;
+  walkMode = false;
+  walk.keys.forward = walk.keys.backward = walk.keys.left = walk.keys.right = false;
+  walk.velocity.set(0, 0, 0);
+  roofGroup.visible = walk.prevRoof;
+  controls.enabled = true;
+  if (walk.savedCam) {
+    camera.position.copy(walk.savedCam.pos);
+    controls.target.copy(walk.savedCam.tgt);
+  }
+  document.getElementById('walk-hint').style.display = 'none';
+  document.getElementById('info').style.display = 'block';
+  setBtn('btn-3d');
+}
+
+walk.controls.addEventListener('unlock', () => { if (walkMode) exitWalk(); });
+
+window.addEventListener('keydown', e => {
+  if (!walkMode) return;
+  switch (e.code) {
+    case 'KeyW': case 'ArrowUp':    walk.keys.forward = true; break;
+    case 'KeyS': case 'ArrowDown':  walk.keys.backward = true; break;
+    case 'KeyA': case 'ArrowLeft':  walk.keys.left = true; break;
+    case 'KeyD': case 'ArrowRight': walk.keys.right = true; break;
+  }
+});
+window.addEventListener('keyup', e => {
+  switch (e.code) {
+    case 'KeyW': case 'ArrowUp':    walk.keys.forward = false; break;
+    case 'KeyS': case 'ArrowDown':  walk.keys.backward = false; break;
+    case 'KeyA': case 'ArrowLeft':  walk.keys.left = false; break;
+    case 'KeyD': case 'ArrowRight': walk.keys.right = false; break;
+  }
+});
+
+function updateWalk(dt) {
+  if (!walkMode) return;
+  // Amortiguación
+  walk.velocity.x -= walk.velocity.x * 10.0 * dt;
+  walk.velocity.z -= walk.velocity.z * 10.0 * dt;
+  walk.direction.z = Number(walk.keys.forward) - Number(walk.keys.backward);
+  walk.direction.x = Number(walk.keys.right)   - Number(walk.keys.left);
+  if (walk.direction.lengthSq() > 0) walk.direction.normalize();
+  if (walk.keys.forward || walk.keys.backward) walk.velocity.z -= walk.direction.z * 30.0 * dt;
+  if (walk.keys.left    || walk.keys.right)    walk.velocity.x -= walk.direction.x * 30.0 * dt;
+  const oldX = camera.position.x, oldZ = camera.position.z;
+  walk.controls.moveRight(-walk.velocity.x * dt);
+  walk.controls.moveForward(-walk.velocity.z * dt);
+  // Colisión: probar X solo, luego Z solo, luego revertir
+  if (isPosBlocked(camera.position.x, camera.position.z)) {
+    camera.position.set(oldX, walk.eyeHeight, camera.position.z);
+    if (isPosBlocked(camera.position.x, camera.position.z)) {
+      camera.position.set(camera.position.x, walk.eyeHeight, oldZ);
+      if (isPosBlocked(camera.position.x, camera.position.z)) {
+        camera.position.set(oldX, walk.eyeHeight, oldZ);
+      }
+    }
+  }
+  camera.position.y = walk.eyeHeight;
+}
+
+document.getElementById('btn-walk').onclick = () => {
+  if (walkMode) exitWalk();
+  else enterWalk();
+};
+
 (function animate() {
   requestAnimationFrame(animate);
-  controls.update();
-  detectRoom();
+  const dt = Math.min(walkClock.getDelta(), 0.1);
+  if (walkMode) updateWalk(dt);
+  else { controls.update(); detectRoom(); }
   renderer.render(scene, camera);
 })();
